@@ -34,6 +34,9 @@ const STOP_LOSS = 0.08;
 const TRAIL_ARM = 0.2;
 const TRAIL_GAP = 0.1;
 const MAX_HOLD_SLOTS = 300;
+const FILLER_TAKE_PROFIT = 0.06;
+const FILLER_STOP_LOSS = 0.04;
+const FILLER_HOLD_SLOTS = 60;
 const MAX_SLIPPAGE_BPS = 10_000;
 
 interface PositionInfo {
@@ -53,6 +56,7 @@ interface SlotFlow {
 
 const info = new Map<string, PositionInfo>();
 const bought = new Set<string>();
+const intent = new Map<string, boolean>();
 
 function priceOf(curve: Curve): number {
   if (curve.virtual_token_reserves === 0n) return 0;
@@ -94,7 +98,12 @@ await runBot({
       let current = info.get(mint);
       if (current === undefined) {
         const entry_price = Number(holding.cost_lamports) / Number(holding.token_amount);
-        current = { entry_price, peak_price: entry_price, open_slot: batch.slot, conviction: false };
+        current = {
+          entry_price,
+          peak_price: entry_price,
+          open_slot: batch.slot,
+          conviction: intent.get(mint) ?? false,
+        };
         info.set(mint, current);
       }
       const curve = state.curves.get(mint);
@@ -104,7 +113,10 @@ await runBot({
       }
     }
     for (const mint of [...info.keys()]) {
-      if (!state.positions.has(mint)) info.delete(mint);
+      if (!state.positions.has(mint)) {
+        info.delete(mint);
+        intent.delete(mint);
+      }
     }
 
     const orders: OrderInput[] = [];
@@ -119,11 +131,11 @@ await runBot({
       const change = price / current.entry_price - 1;
       const peak_change = current.peak_price / current.entry_price - 1;
       const held = batch.slot - current.open_slot;
-      const exit =
-        change >= TAKE_PROFIT ||
-        change <= -STOP_LOSS ||
-        (peak_change >= TRAIL_ARM && price <= current.peak_price * (1 - TRAIL_GAP)) ||
-        held >= MAX_HOLD_SLOTS;
+      const take_profit = current.conviction ? TAKE_PROFIT : FILLER_TAKE_PROFIT;
+      const stop_loss = current.conviction ? STOP_LOSS : FILLER_STOP_LOSS;
+      const hold_limit = current.conviction ? MAX_HOLD_SLOTS : FILLER_HOLD_SLOTS;
+      const trail = current.conviction && peak_change >= TRAIL_ARM && price <= current.peak_price * (1 - TRAIL_GAP);
+      const exit = change >= take_profit || change <= -stop_loss || trail || held >= hold_limit;
       if (exit) {
         const sell: SellInput = {
           side: 'sell',
@@ -185,8 +197,7 @@ await runBot({
       };
       orders.push(buy);
       bought.add(candidate.mint);
-      const known = info.get(candidate.mint);
-      if (known !== undefined) known.conviction = candidate.conviction;
+      intent.set(candidate.mint, candidate.conviction);
       free -= candidate.size + fee;
       placed += 1;
     }
