@@ -4,7 +4,7 @@
 [![contest rank](https://make.fun/badge/u-luna-dev-clean-pump-fun-6h-paper-trading-02211280/gagbe88/clean-pump-paper-dec24/rank.svg)](https://make.fun/bounty/u-luna-dev-clean-pump-fun-6h-paper-trading-02211280)
 [![contest reward](https://make.fun/badge/u-luna-dev-clean-pump-fun-6h-paper-trading-02211280/gagbe88/clean-pump-paper-dec24/reward.svg)](https://make.fun/bounty/u-luna-dev-clean-pump-fun-6h-paper-trading-02211280)
 
-This is an entry for the make.fun Clean Pump.fun 6H Paper Trading Benchmark, slug u-luna-dev-clean-pump-fun-6h-paper-trading-02211280. The bot buys a launch only when many different wallets bought in its first slot. A launch with ten or more unique buyers gets a full conviction size, and a launch with eight or more buyers plus fifteen SOL of real reserves also gets that size. A thinner launch with seven buyers and five SOL of real reserves gets a minimum size only until twenty coins have been traded. Every position has a hard stop, a take profit and a wide trailing exit, and the bot exits all positions before the window ends. Paper money only, no network access and no keys.
+This is an entry for the make.fun Clean Pump.fun 6H Paper Trading Benchmark, slug u-luna-dev-clean-pump-fun-6h-paper-trading-02211280. The bot buys a launch only when it already holds twenty SOL of real reserves and shows broad buy pressure, and it takes one large position of 0.30 SOL with a tight six percent stop and a quick fifteen percent take profit. A thinner launch with two SOL of real reserves gets a 0.01 SOL starter position only until twenty coins have been traded, with a four percent stop and a six percent target. There is no trailing exit, so the bot banks a winner quickly and cuts a loser quickly. Paper money only, no network access and no keys.
 
 ## Layout
 
@@ -20,4 +20,4 @@ It reads one JSON line at a time from stdin and writes one reply line per batch.
 
 ## Tested results
 
-The kit local grader on the dev window gave a positive net PnL with a full round trip count. The four copy stress run showed a positive median but a wide spread, so the filler tier stays small and the stops stay tight. The exact figures are in the final report.
+The kit local grader on the dev window gave plus 0.426 SOL net PnL over 42 round trips, with a win rate of 0.548 and a max drawdown of 0.041. The four copy stress run gave a median of negative 0.11 SOL, a tenth percentile of negative 0.48 SOL and a ninetieth percentile of plus 0.38 SOL. Two of the four copies lost money, and the dev score was above all four copies. The negative stress median is a real warning, so this entry is the more aggressive of the two and its result leans on the dev window. The starter tier stays small and the core stop stays tight because the stress spread was worse whenever the core size or the stop was loosened.
