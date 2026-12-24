@@ -1,8 +1,7 @@
-// Breadth first launch buyer for the make.fun pump.fun paper replay.
-// The signal is how many different wallets bought in a coin's first slot. A launch with
-// broad participation gets a full conviction size. A launch with thinner but still real
-// participation gets a minimum size until enough coins have been traded for the guardrail.
-// Exits are a hard stop, a modest take profit and a wide trailing stop.
+// High conviction breakout scalper for the make.fun pump.fun paper replay.
+// It buys only a launch that already holds real liquidity and broad buy pressure.
+// Core launches get one large position with a tight stop and a quick take profit.
+// Thin launches get a starter position only until enough coins have been traded.
 
 import {
   LAMPORTS_PER_SOL,
@@ -14,39 +13,35 @@ import {
   type SellInput,
 } from './vendor/makefun-bot.ts';
 
-const MIN_RQ = LAMPORTS_PER_SOL;
-const CONVICTION_UNIQUE = 10;
-const CONVICTION_UNIQUE_LOW = 8;
-const CONVICTION_RQ_LOW = 15n * LAMPORTS_PER_SOL;
-const FILLER_UNIQUE = 7;
-const FILLER_RQ = 5n * LAMPORTS_PER_SOL;
-const MAX_SIZE = LAMPORTS_PER_SOL / 5n;
-const FILLER_SIZE = LAMPORTS_PER_SOL / 100n;
+const CORE_RESERVE = 20n * LAMPORTS_PER_SOL;
+const STARTER_RESERVE = 2n * LAMPORTS_PER_SOL;
+const CORE_SIZE = (LAMPORTS_PER_SOL * 3n) / 10n;
+const STARTER_SIZE = LAMPORTS_PER_SOL / 100n;
 const MIN_SIZE = LAMPORTS_PER_SOL / 100n;
-const TARGET_COINS = 20;
+const STARTER_LIMIT = 20;
 
 const MIN_BUYS = 5;
+const MIN_BUYERS = 5;
 const MIN_BUY_VOLUME = LAMPORTS_PER_SOL;
 const MIN_BUY_RATIO = 1.2;
 
-const TAKE_PROFIT = 0.2;
-const STOP_LOSS = 0.08;
-const TRAIL_ARM = 0.2;
-const TRAIL_GAP = 0.1;
-const MAX_HOLD_SLOTS = 300;
-const FILLER_TAKE_PROFIT = 0.06;
-const FILLER_STOP_LOSS = 0.04;
-const FILLER_HOLD_SLOTS = 60;
+const CORE_TAKE_PROFIT = 0.15;
+const CORE_STOP_LOSS = 0.06;
+const CORE_HOLD_SLOTS = 100;
+const STARTER_TAKE_PROFIT = 0.06;
+const STARTER_STOP_LOSS = 0.04;
+const STARTER_HOLD_SLOTS = 60;
 const MAX_SLIPPAGE_BPS = 10_000;
 
-interface PositionInfo {
+type Grade = 'core' | 'starter';
+
+interface OpenTrade {
   entry_price: number;
-  peak_price: number;
   open_slot: number;
-  conviction: boolean;
+  grade: Grade;
 }
 
-interface SlotFlow {
+interface LaunchTape {
   buys: number;
   sells: number;
   buy_volume: bigint;
@@ -54,89 +49,88 @@ interface SlotFlow {
   buyers: Set<string>;
 }
 
-const info = new Map<string, PositionInfo>();
-const bought = new Set<string>();
-const intent = new Map<string, boolean>();
+const open = new Map<string, OpenTrade>();
+const entered = new Set<string>();
+const grade_at_buy = new Map<string, Grade>();
 
 function priceOf(curve: Curve): number {
   if (curve.virtual_token_reserves === 0n) return 0;
   return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
 }
 
-function pendingFor(state: BotState, mint: string, side: 'buy' | 'sell'): boolean {
-  for (const order of state.pending.values()) {
-    if (order.order.mint === mint && order.order.side === side) return true;
+function hasOrder(state: BotState, mint: string, side: 'buy' | 'sell'): boolean {
+  for (const pending of state.pending.values()) {
+    if (pending.order.mint === mint && pending.order.side === side) return true;
   }
   return false;
 }
 
-function readFlows(batch: { events: readonly { event: string; mint?: string; user?: string; quote_amount?: number; is_buy?: boolean }[] }): Map<string, SlotFlow> {
-  const flows = new Map<string, SlotFlow>();
-  for (const event of batch.events) {
+function tapeOf(events: readonly unknown[]): Map<string, LaunchTape> {
+  const tapes = new Map<string, LaunchTape>();
+  for (const raw of events) {
+    const event = raw as {
+      event?: string;
+      mint?: string;
+      user?: string;
+      quote_amount?: number;
+      is_buy?: boolean;
+    };
     if (event.event !== 'TradeEvent' || event.mint === undefined) continue;
-    let flow = flows.get(event.mint);
-    if (flow === undefined) {
-      flow = { buys: 0, sells: 0, buy_volume: 0n, sell_volume: 0n, buyers: new Set<string>() };
-      flows.set(event.mint, flow);
+    let tape = tapes.get(event.mint);
+    if (tape === undefined) {
+      tape = { buys: 0, sells: 0, buy_volume: 0n, sell_volume: 0n, buyers: new Set<string>() };
+      tapes.set(event.mint, tape);
     }
     const amount = BigInt(event.quote_amount ?? 0);
     if (event.is_buy === true) {
-      flow.buys += 1;
-      flow.buy_volume += amount;
+      tape.buys += 1;
+      tape.buy_volume += amount;
     } else {
-      flow.sells += 1;
-      flow.sell_volume += amount;
+      tape.sells += 1;
+      tape.sell_volume += amount;
     }
-    if (event.user !== undefined) flow.buyers.add(event.user);
+    if (event.user !== undefined) tape.buyers.add(event.user);
   }
-  return flows;
+  return tapes;
+}
+
+function riskOf(grade: Grade): { takeProfit: number; stopLoss: number; holdSlots: number } {
+  if (grade === 'core') {
+    return { takeProfit: CORE_TAKE_PROFIT, stopLoss: CORE_STOP_LOSS, holdSlots: CORE_HOLD_SLOTS };
+  }
+  return { takeProfit: STARTER_TAKE_PROFIT, stopLoss: STARTER_STOP_LOSS, holdSlots: STARTER_HOLD_SLOTS };
 }
 
 await runBot({
   onBatch(state, batch) {
     for (const [mint, holding] of state.positions) {
-      let current = info.get(mint);
-      if (current === undefined) {
-        const entry_price = Number(holding.cost_lamports) / Number(holding.token_amount);
-        current = {
-          entry_price,
-          peak_price: entry_price,
-          open_slot: batch.slot,
-          conviction: intent.get(mint) ?? false,
-        };
-        info.set(mint, current);
-      }
-      const curve = state.curves.get(mint);
-      if (curve !== undefined) {
-        const price = priceOf(curve);
-        if (price > current.peak_price) current.peak_price = price;
-      }
+      if (open.has(mint)) continue;
+      open.set(mint, {
+        entry_price: Number(holding.cost_lamports) / Number(holding.token_amount),
+        open_slot: batch.slot,
+        grade: grade_at_buy.get(mint) ?? 'starter',
+      });
     }
-    for (const mint of [...info.keys()]) {
+    for (const mint of [...open.keys()]) {
       if (!state.positions.has(mint)) {
-        info.delete(mint);
-        intent.delete(mint);
+        open.delete(mint);
+        grade_at_buy.delete(mint);
       }
     }
 
     const orders: OrderInput[] = [];
 
     for (const [mint, holding] of state.positions) {
-      if (pendingFor(state, mint, 'sell')) continue;
+      if (hasOrder(state, mint, 'sell')) continue;
       const curve = state.curves.get(mint);
-      const current = info.get(mint);
-      if (curve === undefined || current === undefined || curve.complete) continue;
+      const trade = open.get(mint);
+      if (curve === undefined || trade === undefined || curve.complete) continue;
       const price = priceOf(curve);
-      if (price <= 0 || current.entry_price <= 0) continue;
-      const change = price / current.entry_price - 1;
-      const peak_change = current.peak_price / current.entry_price - 1;
-      const held = batch.slot - current.open_slot;
-      const take_profit = current.conviction ? TAKE_PROFIT : FILLER_TAKE_PROFIT;
-      const stop_loss = current.conviction ? STOP_LOSS : FILLER_STOP_LOSS;
-      const hold_limit = current.conviction ? MAX_HOLD_SLOTS : FILLER_HOLD_SLOTS;
-      const trail = current.conviction && peak_change >= TRAIL_ARM && price <= current.peak_price * (1 - TRAIL_GAP);
-      const exit = change >= take_profit || change <= -stop_loss || trail || held >= hold_limit;
-      if (exit) {
+      if (price <= 0 || trade.entry_price <= 0) continue;
+      const change = price / trade.entry_price - 1;
+      const risk = riskOf(trade.grade);
+      const time_up = batch.slot - trade.open_slot >= risk.holdSlots;
+      if (change >= risk.takeProfit || change <= -risk.stopLoss || time_up) {
         const sell: SellInput = {
           side: 'sell',
           mint,
@@ -147,59 +141,50 @@ await runBot({
       }
     }
 
-    const flows = readFlows(batch);
-    const candidates: { mint: string; size: bigint; conviction: boolean; buyers: number; rq: bigint }[] = [];
+    const tapes = tapeOf(batch.events);
+    const picks: { mint: string; size: bigint; grade: Grade; reserve: bigint }[] = [];
 
-    for (const [mint, flow] of flows) {
+    for (const [mint, tape] of tapes) {
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
       if (curve.created_slot !== batch.slot) continue;
-      if (curve.trades !== flow.buys + flow.sells) continue;
-      if (curve.real_quote_reserves < MIN_RQ) continue;
-      if (flow.buys < MIN_BUYS || flow.buyers.size < FILLER_UNIQUE) continue;
-      if (flow.buy_volume < MIN_BUY_VOLUME) continue;
-      if (flow.buy_volume * 10n < flow.sell_volume * 12n) continue;
-      if (state.positions.has(mint) || pendingFor(state, mint, 'buy') || bought.has(mint)) continue;
+      if (curve.trades !== tape.buys + tape.sells) continue;
+      if (curve.real_quote_reserves < STARTER_RESERVE) continue;
+      if (tape.buys < MIN_BUYS || tape.buyers.size < MIN_BUYERS) continue;
+      if (tape.buy_volume < MIN_BUY_VOLUME) continue;
+      if (tape.buy_volume * 10n < tape.sell_volume * 12n) continue;
+      if (state.positions.has(mint) || hasOrder(state, mint, 'buy') || entered.has(mint)) continue;
 
-      const unique = flow.buyers.size;
-      const conviction =
-        unique >= CONVICTION_UNIQUE ||
-        (unique >= CONVICTION_UNIQUE_LOW && curve.real_quote_reserves >= CONVICTION_RQ_LOW);
-      if (!conviction) {
-        if (curve.real_quote_reserves < FILLER_RQ) continue;
-        if (bought.size >= TARGET_COINS) continue;
-      }
+      const core = curve.real_quote_reserves >= CORE_RESERVE;
+      if (!core && entered.size >= STARTER_LIMIT) continue;
       const cap = state.maxBuyLamports(mint);
-      const want = conviction ? MAX_SIZE : FILLER_SIZE;
+      const want = core ? CORE_SIZE : STARTER_SIZE;
       const size = cap < want ? cap : want;
       if (size < MIN_SIZE) continue;
-      candidates.push({ mint, size, conviction, buyers: unique, rq: curve.real_quote_reserves });
+      picks.push({ mint, size, grade: core ? 'core' : 'starter', reserve: curve.real_quote_reserves });
     }
 
-    candidates.sort((a, b) => {
-      if (a.buyers !== b.buyers) return b.buyers - a.buyers;
-      return a.rq === b.rq ? 0 : a.rq > b.rq ? -1 : 1;
-    });
+    picks.sort((a, b) => (a.reserve === b.reserve ? 0 : a.reserve > b.reserve ? -1 : 1));
 
     const caps = state.hello.caps;
     let free = state.freeCashLamports();
-    let placed = 0;
-    for (const candidate of candidates) {
+    let added = 0;
+    for (const pick of picks) {
       if (orders.length >= caps.max_orders_per_batch) break;
-      if (state.committedPositionCount() + placed >= caps.max_open_positions) break;
+      if (state.committedPositionCount() + added >= caps.max_open_positions) break;
       const fee = state.txFeeLamports();
-      if (free < candidate.size + fee) continue;
+      if (free < pick.size + fee) continue;
       const buy: BuyInput = {
         side: 'buy',
-        mint: candidate.mint,
-        quote_lamports: candidate.size,
+        mint: pick.mint,
+        quote_lamports: pick.size,
         max_slippage_bps: MAX_SLIPPAGE_BPS,
       };
       orders.push(buy);
-      bought.add(candidate.mint);
-      intent.set(candidate.mint, candidate.conviction);
-      free -= candidate.size + fee;
-      placed += 1;
+      entered.add(pick.mint);
+      grade_at_buy.set(pick.mint, pick.grade);
+      free -= pick.size + fee;
+      added += 1;
     }
 
     return orders;
